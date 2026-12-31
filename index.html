@@ -1126,23 +1126,34 @@ function bytesToB64(bytes) {
 function savePayload() {
   return { app: 'stickman-tower', v: SAVE_VERSION, name: Store.account().name, time: Date.now(), save: Store.S };
 }
+/* 存檔碼整包加密並附驗證碼：看不到裡面的數值，改掉任何一個字就讀不進去。
+   金鑰寫在程式裡，擋得住直接改碼，擋不住看得懂程式、或用開發者工具改瀏覽器資料的人。 */
+const SEAL_KEY = sha256(['tower', 'legend', 'seal'].join('/') + [41, 7, 96, 13].map(n => (n * 2654435761) >>> 0).join('.'));
+function sealBytes(bytes, nonce) {   // SHA-256 串流密碼：同一個函式做加密與解密
+  const out = new Uint8Array(bytes.length);
+  let pad = '';
+  for (let i = 0; i < bytes.length; i++) {
+    if (i % 32 === 0) pad = sha256(`${SEAL_KEY}|${nonce}|${i / 32}`);
+    out[i] = bytes[i] ^ parseInt(pad.substr((i % 32) * 2, 2), 16);
+  }
+  return out;
+}
+const sealTag = (nonce, body) => sha256(SEAL_KEY + sha256(`${SEAL_KEY}|${nonce}|${body}`)).slice(0, 32);
 function exportCode() {
-  const b64 = bytesToB64(new TextEncoder().encode(JSON.stringify(savePayload())));
-  return `ST1.${b64}.${sha256(b64).slice(0, 8)}`;
+  const nonce = sha256(`${Math.random()}:${Date.now()}`).slice(0, 24);
+  const body = bytesToB64(sealBytes(new TextEncoder().encode(JSON.stringify(savePayload())), nonce));
+  return `ST2.${nonce}.${body}.${sealTag(nonce, body)}`;
 }
 function parseCode(text) {
-  const src = String(text || '').trim();
-  if (!src) throw new Error('請先貼上存檔碼或 JSON');
-  let obj;
-  if (src[0] === '{') {
-    try { obj = JSON.parse(src); } catch (e) { throw new Error('JSON 內容無法解析'); }
-  } else {
-    const m = src.replace(/\s+/g, '').match(/^ST1\.([A-Za-z0-9+/=]+)\.([0-9a-f]{8})$/);
-    if (!m) throw new Error('存檔碼格式不正確');
-    if (sha256(m[1]).slice(0, 8) !== m[2]) throw new Error('存檔碼不完整或已損毀');
-    obj = JSON.parse(new TextDecoder().decode(Uint8Array.from(atob(m[1]), c => c.charCodeAt(0))));
-  }
-  const save = obj.save || obj;
+  const src = String(text || '').replace(/\s+/g, '');
+  if (!src) throw new Error('請先貼上存檔碼');
+  // 沒加密的舊格式可以被任意改數值，一律不收
+  if (src.startsWith('ST1.') || src[0] === '{') throw new Error('舊版存檔碼已停用。請在原本的裝置登入該帳號，重新匯出一次');
+  const m = src.match(/^ST2\.([0-9a-f]{24})\.([A-Za-z0-9+/=]+)\.([0-9a-f]{32})$/);
+  if (!m) throw new Error('存檔碼格式不正確');
+  if (sealTag(m[1], m[2]) !== m[3]) throw new Error('存檔碼不完整或已損毀');
+  const obj = JSON.parse(new TextDecoder().decode(sealBytes(Uint8Array.from(atob(m[2]), c => c.charCodeAt(0)), m[1])));
+  const save = obj.save;
   if (!save || !save.chars || !save.acc) throw new Error('這不是《高塔傳說》的存檔');
   return { name: String(obj.name || '未知'), save: normalizeSave(save) };
 }
@@ -9865,6 +9876,18 @@ const Input = {
   keys: new Set(), joy: { id: null, bx: 0, by: 0, x: 0, y: 0 }, atk: new Set(),
   mouseDown: false, mouse: { x: 0, y: 0 }, queued: { skill: null, skill2: null, ult: null, dash: null }, dashPtr: new Set(), preview: null,
 
+  /* 每根按著的手指都在這裡登記「怎麼放開」。手機瀏覽器偶爾不把放開事件送回原本的按鍵
+     （手指滑到系統手勢區、切到別的 App、指標被收回），靠這張表補收，按鍵才不會一直卡在按著 */
+  holds: new Map(),
+  hold(id, release) { this.free(id); this.holds.set(id, release); },
+  free(id) { const release = this.holds.get(id); if (release) { this.holds.delete(id); release(); } },
+  releaseAll() { for (const id of [...this.holds.keys()]) this.free(id); },
+  /* 螢幕上已經沒有手指：等按鍵自己的放開事件跑完，剩下沒放開的補放 */
+  allUp() {
+    const left = [...this.holds];
+    setTimeout(() => { for (const [id, release] of left) if (this.holds.get(id) === release) this.free(id); }, 0);
+  },
+
   dashHeld() { return this.dashPtr.size > 0 || this.keys.has('ShiftLeft') || this.keys.has('ShiftRight'); },
 
   move() {
@@ -9879,6 +9902,7 @@ const Input = {
   angleTo(vx, vy) { return Math.atan2((vy - (Render.H * 0.56 - 30)) / YS, vx - Render.W / 2); },
   mouseAim() { return this.mouseDown ? this.angleTo(this.mouse.x, this.mouse.y) : null; },
   reset() {
+    this.releaseAll();
     this.keys.clear(); this.atk.clear(); this.mouseDown = false;
     this.joy.id = null; this.joy.x = this.joy.y = 0;
     this.queued.skill = this.queued.skill2 = this.queued.ult = this.queued.dash = null; this.dashPtr.clear(); this.preview = null;
@@ -9903,6 +9927,7 @@ const Input = {
       if (this.joy.id !== null || x > Screen.W * 0.55) return;
       Object.assign(this.joy, { id: e.pointerId, bx: clamp(x, 70, Screen.W * 0.5), by: clamp(y, 90, Screen.H - 66), x: 0, y: 0 });
       try { layer.setPointerCapture(e.pointerId); } catch (err) { /* 指標已結束 */ }
+      this.hold(e.pointerId, () => { this.joy.id = null; this.joy.x = this.joy.y = 0; Hud.joyRest(); });
       Hud.joyMove(this.joy.bx, this.joy.by, 0, 0, true);
       this.drag(x, y);
     });
@@ -9913,13 +9938,22 @@ const Input = {
     });
     const end = e => {
       if (e.pointerType === 'mouse') { if (e.button === 0 || e.type === 'pointercancel') this.mouseDown = false; return; }
-      if (e.pointerId !== this.joy.id) return;
-      this.joy.id = null; this.joy.x = this.joy.y = 0;
-      Hud.joyRest();
+      if (e.pointerId === this.joy.id) this.free(e.pointerId);
     };
     layer.addEventListener('pointerup', end);
     layer.addEventListener('pointercancel', end);
+    layer.addEventListener('lostpointercapture', e => { if (e.target === layer && e.pointerId === this.joy.id) this.free(e.pointerId); });
     window.addEventListener('pointerup', e => { if (e.pointerType === 'mouse' && e.button === 0) this.mouseDown = false; });
+
+    // 放開事件落到別的元素時，在 window 補收（冒泡階段，按鍵自己的處理已經先跑完）
+    window.addEventListener('pointerup', e => this.free(e.pointerId));
+    window.addEventListener('pointercancel', e => this.free(e.pointerId));
+    // 新的第一根手指按下＝畫面上沒有其他手指，之前還記著的按住全是漏收的
+    window.addEventListener('pointerdown', e => { if (e.pointerType === 'touch' && e.isPrimary) this.releaseAll(); }, true);
+    const lifted = e => { if (!e.touches.length) this.allUp(); };
+    window.addEventListener('touchend', lifted, true);
+    window.addEventListener('touchcancel', lifted, true);
+    document.addEventListener('visibilitychange', () => { if (document.hidden) this.reset(); });
 
     window.addEventListener('keydown', e => {
       if (!B.on || /INPUT|TEXTAREA/.test(document.activeElement && document.activeElement.tagName)) return;
@@ -9949,11 +9983,14 @@ const Input = {
   /* 技能／大招：點擊自動瞄準，拖曳指定方向 */
   bindSkillButton(btn, name) {
     let id = null, sx = 0, sy = 0, angle = null;
+    const drop = () => { id = null; btn.classList.remove('down'); if (this.preview && this.preview.kind === name) this.preview = null; };
     btn.addEventListener('pointerdown', e => {
       e.preventDefault(); e.stopPropagation();
-      if (!this.live() || id !== null) return;
+      if (!this.live()) return;
+      if (id !== null) this.free(id);   // 同一顆鍵又被按下：上一次的放開漏掉了
       id = e.pointerId; angle = null; [sx, sy] = Screen.toVirtual(e);
       try { btn.setPointerCapture(id); } catch (err) { /* 指標已結束 */ }
+      this.hold(id, drop);
       btn.classList.add('down');
     });
     btn.addEventListener('pointermove', e => {
@@ -9964,38 +10001,43 @@ const Input = {
     });
     const end = (e, cast) => {
       if (e.pointerId !== id) return;
-      id = null; btn.classList.remove('down'); this.preview = null;
+      this.free(id);
       if (cast && this.live()) this.queued[name] = { aim: angle };
     };
     btn.addEventListener('pointerup', e => end(e, true));
     btn.addEventListener('pointercancel', e => end(e, false));
+    btn.addEventListener('lostpointercapture', e => { if (e.target === btn) end(e, false); });
   },
   /* 衝刺鍵：按下立即衝刺，按住不放轉疾跑 */
   bindDashButton(btn) {
     btn.addEventListener('pointerdown', e => {
       e.preventDefault(); e.stopPropagation();
       if (!this.live()) return;
-      this.dashPtr.add(e.pointerId); this.queued.dash = true;
-      try { btn.setPointerCapture(e.pointerId); } catch (err) { /* 指標已結束 */ }
+      const id = e.pointerId;
+      try { btn.setPointerCapture(id); } catch (err) { /* 指標已結束 */ }
+      this.hold(id, () => { this.dashPtr.delete(id); if (!this.dashPtr.size) btn.classList.remove('down'); });
+      this.dashPtr.add(id); this.queued.dash = true;
       btn.classList.add('down');
     });
-    const end = e => { this.dashPtr.delete(e.pointerId); if (!this.dashPtr.size) btn.classList.remove('down'); };
+    const end = e => this.free(e.pointerId);
     btn.addEventListener('pointerup', end);
     btn.addEventListener('pointercancel', end);
-    btn.addEventListener('lostpointercapture', end);
+    btn.addEventListener('lostpointercapture', e => { if (e.target === btn) end(e); });
   },
   bindAttackButton(btn) {
     btn.addEventListener('pointerdown', e => {
       e.preventDefault(); e.stopPropagation();
       if (!this.live()) return;
-      this.atk.add(e.pointerId);
-      try { btn.setPointerCapture(e.pointerId); } catch (err) { /* 指標已結束 */ }
+      const id = e.pointerId;
+      try { btn.setPointerCapture(id); } catch (err) { /* 指標已結束 */ }
+      this.hold(id, () => { this.atk.delete(id); if (!this.atk.size) btn.classList.remove('down'); });
+      this.atk.add(id);
       btn.classList.add('down');
     });
-    const end = e => { this.atk.delete(e.pointerId); if (!this.atk.size) btn.classList.remove('down'); };
+    const end = e => this.free(e.pointerId);
     btn.addEventListener('pointerup', end);
     btn.addEventListener('pointercancel', end);
-    btn.addEventListener('lostpointercapture', end);
+    btn.addEventListener('lostpointercapture', e => { if (e.target === btn) end(e); });
   },
 };
 
@@ -11032,7 +11074,7 @@ const Backup = {
     });
   },
   openImport() {
-    const m = UI.modal('匯入存檔碼', `<div class="col"><textarea class="code" placeholder="在這裡貼上存檔碼" aria-label="存檔碼" autocapitalize="off" autocorrect="off" spellcheck="false"></textarea><div class="spread"><label class="btn">${icon('upload')}從檔案讀取<input type="file" accept=".txt,.json,text/plain" hidden></label><button class="btn gold" data-q="read">讀取存檔</button></div><div class="result col"></div></div>`);
+    const m = UI.modal('匯入存檔碼', `<div class="col"><textarea class="code" placeholder="在這裡貼上存檔碼" aria-label="存檔碼" autocapitalize="off" autocorrect="off" spellcheck="false"></textarea><div class="spread"><label class="btn">${icon('upload')}從檔案讀取<input type="file" accept=".txt,text/plain" hidden></label><button class="btn gold" data-q="read">讀取存檔</button></div><div class="result col"></div></div>`);
     const area = $('textarea', m.body), result = $('.result', m.body);
     let data = null;
     $('input[type=file]', m.body).addEventListener('change', e => {
